@@ -1,0 +1,158 @@
+diff --git a/backend/internal/pkg/claude/constants.go b/backend/internal/pkg/claude/constants.go
+index c6b13f4..cf70b83 100644
+--- a/backend/internal/pkg/claude/constants.go
++++ b/backend/internal/pkg/claude/constants.go
+@@ -26,7 +26,9 @@ const (
+ 	BetaContextManagement           = "context-management-2025-06-27"
+ 	BetaThinkingBindingControls     = "thinking-binding-controls-2026-08-01"
+ 	BetaMidConversationOutputConfig = "mid-conversation-output-config-2026-07-01"
+-	BetaExtendedCacheTTL            = "extended-cache-ttl-2025-04-11"
++	// Claude Code 2.1.283 uses this beta for messages[].output_config.
++	BetaPerTurnControl   = "per-turn-control-2026-07-01"
++	BetaExtendedCacheTTL = "extended-cache-ttl-2025-04-11"
+ 
+ 	// server-side refusal fallback beta 字段族（beta Messages API 专有）。
+ 	// 客户端（Claude Code / SDK / OpenCode 等）会默认透传 body.fallbacks /
+diff --git a/backend/internal/service/gateway_per_turn_control_test.go b/backend/internal/service/gateway_per_turn_control_test.go
+new file mode 100644
+index 0000000..dcaf16e
+--- /dev/null
++++ b/backend/internal/service/gateway_per_turn_control_test.go
+@@ -0,0 +1,88 @@
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++// Minimized from an official Claude Code 2.1.283 request. Newer clients use
++// per-turn-control for messages[].output_config. Keep the current turn's effort
++// distinct from the top-level default so silently dropping it is observable.
++func TestGatewayService_ForwardPreservesPerTurnControl(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	const perTurnBeta = "per-turn-control-2026-07-01"
++	const legacyBeta = "mid-conversation-output-config-2026-07-01"
++	for _, kind := range []string{AccountTypeOAuth, AccountTypeSetupToken, AccountTypeAPIKey} {
++		for _, tc := range []struct {
++			name, beta                        string
++			filter, wantControl, emptyControl bool
++		}{
++			{name: "native_per_turn", beta: perTurnBeta, wantControl: true},
++			{name: "native_empty_control", beta: perTurnBeta, wantControl: true, emptyControl: true},
++			{name: "legacy_control", beta: legacyBeta, wantControl: true},
++			{name: "no_control_capability", wantControl: false},
++			{name: "per_turn_removed_from_final_header", beta: perTurnBeta, filter: true, wantControl: false},
++		} {
++			t.Run(kind+"/"+tc.name, func(t *testing.T) {
++				body := []byte(`{"model":"claude-opus-5-5","max_tokens":128000,"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"high"},"stream":true,"metadata":{"user_id":"{\"device_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"account_uuid\":\"\",\"session_id\":\"11111111-1111-4111-8111-111111111111\"}"},"messages":[{"role":"user","content":"Reply with OK."},{"role":"system","content":[{"type":"text","text":"Environment fixture"}],"output_config":{"effort":"medium"}}]}`)
++				if tc.emptyControl {
++					body = []byte(strings.Replace(string(body), `"content":[{"type":"text","text":"Environment fixture"}]`, `"content":[]`, 1))
++				}
++				rec := httptest.NewRecorder()
++				c, _ := gin.CreateTestContext(rec)
++				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body)))
++				c.Request.Header.Set("User-Agent", "claude-cli/2.1.283 (external, sdk-cli)")
++				c.Request.Header.Set("Anthropic-Beta", "claude-code-20250219,mid-conversation-system-2026-04-07,"+tc.beta)
++				parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
++				require.NoError(t, err)
++				require.True(t, isClaudeCodeClient(c.GetHeader("User-Agent"), parsed.MetadataUserID))
++				sse := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2,\"cache_read_input_tokens\":29185}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
++				upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}}
++				svc := newStreamingResponseTestGatewayService()
++				svc.httpUpstream = upstream
++				svc.deferredService = &DeferredService{}
++				if tc.filter && kind != AccountTypeAPIKey {
++					rules, _ := json.Marshal(map[string]any{"rules": []map[string]string{{"beta_token": perTurnBeta, "action": "filter", "scope": "all"}}})
++					svc.settingService = NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{SettingKeyBetaPolicySettings: string(rules)}}, svc.cfg)
++				}
++				account := newAnthropicAPIKeyAccountForTest()
++				account.Type = kind
++				account.Credentials["access_token"] = "dummy-upstream-token"
++				if tc.filter && kind == AccountTypeAPIKey {
++					// API-key passthrough uses account header overrides instead of OAuth beta policy.
++					account.Credentials["header_override_enabled"] = true
++					account.Credentials["header_overrides"] = map[string]any{"anthropic-beta": "claude-code-20250219,mid-conversation-system-2026-04-07"}
++				}
++				result, err := svc.Forward(context.Background(), c, account, parsed)
++				require.NoError(t, err)
++				require.NotNil(t, result)
++				require.Equal(t, tc.wantControl, gjson.GetBytes(upstream.lastBody, "messages.1.output_config").Exists())
++				if tc.wantControl {
++					require.Equal(t, "medium", gjson.GetBytes(upstream.lastBody, "messages.1.output_config.effort").String())
++				}
++				require.Equal(t, "high", gjson.GetBytes(upstream.lastBody, "output_config.effort").String())
++				require.Equal(t, int64(128000), gjson.GetBytes(upstream.lastBody, "max_tokens").Int())
++				require.Equal(t, "adaptive", gjson.GetBytes(upstream.lastBody, "thinking.type").String())
++				require.Equal(t, "omitted", gjson.GetBytes(upstream.lastBody, "thinking.display").String())
++				require.Len(t, gjson.GetBytes(upstream.lastBody, "messages").Array(), 2)
++				if tc.emptyControl {
++					require.Empty(t, gjson.GetBytes(upstream.lastBody, "messages.1.content").Array())
++				} else {
++					require.Equal(t, "Environment fixture", gjson.GetBytes(upstream.lastBody, "messages.1.content.0.text").String())
++				}
++				require.Equal(t, tc.beta == perTurnBeta && !tc.filter, anthropicBetaTokensContains(getHeaderRaw(upstream.lastReq.Header, "anthropic-beta"), perTurnBeta))
++				require.Equal(t, 1, result.Usage.OutputTokens)
++				require.Equal(t, sse, rec.Body.String())
++			})
++		}
++	}
++}
+diff --git a/backend/internal/service/gateway_request.go b/backend/internal/service/gateway_request.go
+index da4e5d6..f960b6a 100644
+--- a/backend/internal/service/gateway_request.go
++++ b/backend/internal/service/gateway_request.go
+@@ -942,8 +942,8 @@ const anthropicBetaContextManagementToken = "context-management-2025-06-27"
+ //   - pi-ai（Harness 使用的 Anthropic provider）会为 opus5 生成形如
+ //     `{"role":"system","content":[],"output_config":{"effort":"high"}}` 的控制消息，
+ //     并请求 `mid-conversation-output-config-2026-07-01` beta
+-//   - 该 output_config 是 **message 级**字段，只有该 beta 保护；顶层 output_config/effort
+-//     不受它约束
++//   - Claude Code 2.1.283 改用 `per-turn-control-2026-07-01` 携带同一字段。
++//     最终 header 含任一能力标记都必须保留；顶层 output_config/effort 不受它们约束
+ //   - OAuth mimic 用 FullClaudeCodeMimicryBetas 覆盖客户端 beta；固定列表漏该 beta 时
+ //     body 字段与 header 不对称 → 上游报 "output_config: Extra inputs are not permitted"
+ //   - 缺 token 时净化消息级 output_config（详见 stripAnthropicMessageOutputConfigUnlessBeta）
+@@ -994,7 +994,7 @@ func sanitizeAnthropicBodyForBetaTokens(body []byte, anthropicBetaHeader string)
+ 		body, changed = b, true
+ 	}
+ 
+-	// messages[].output_config：mid-conversation-output-config beta 专属字段。
++	// messages[].output_config：接受旧 mid-conversation-output-config 或新 per-turn-control beta。
+ 	// 顶层 output_config / effort 不受该 beta 约束，本分支只净化消息内字段。
+ 	if b, deleted := stripAnthropicMessageOutputConfigUnlessBeta(body, anthropicBetaHeader); deleted {
+ 		body, changed = b, true
+@@ -1043,17 +1043,18 @@ func anthropicBetaTokensContains(header, token string) bool {
+ }
+ 
+ // stripAnthropicMessageOutputConfigUnlessBeta 在 anthropic-beta header 缺
+-// mid-conversation-output-config beta 时，净化 **messages[].output_config**：
++// mid-conversation-output-config 和 per-turn-control 两种 beta 都缺失时，净化 **messages[].output_config**：
+ //   - 仅为携带 message-level output_config 的消息剥该字段；
+ //   - 若该消息 role=system 且 content 无正文（缺失 / null / 空 string / 空 array /
+ //     仅空 text 块），整条删除（pi-ai 为 opus5 生成的空 system 控制消息即此形态）；
+ //   - system 有正文则保留正文与其余字段；user/assistant 只剥字段，绝不整条删除；
+ //   - 无任何消息携带该字段时返回原 body（字节 no-op）。
+ //
+-// header 含该 beta 时完全保留。顶层 output_config / effort 不属于该 beta 保护范围，
++// header 含任一支持该字段的 beta 时完全保留。顶层 output_config / effort 不属于该 beta 保护范围，
+ // 本函数不做任何处理。多条删除用「稳健重建」实现，保留其余字段与消息先后顺序。
+ func stripAnthropicMessageOutputConfigUnlessBeta(body []byte, anthropicBetaHeader string) ([]byte, bool) {
+-	if anthropicBetaTokensContains(anthropicBetaHeader, claude.BetaMidConversationOutputConfig) {
++	if anthropicBetaTokensContains(anthropicBetaHeader, claude.BetaMidConversationOutputConfig) ||
++		anthropicBetaTokensContains(anthropicBetaHeader, claude.BetaPerTurnControl) {
+ 		return body, false
+ 	}
+ 	// 快速路径：body 中不含 output_config 字面量时无需解析。
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,9 @@
+{
+  "as_of": 1893456000,
+  "accounts": [
+    {"plan_type": "business", "status": "active", "schedulable": true, "quota": {"rate_limit": {"primary_window": {"used_percent": 40}}}},
+    {"plan_type": "team", "status": "active", "quota": {"rate_limit": {"allowed": true}, "additional_rate_limits": [{"rate_limit": {"secondary_window": {"used_percent": 100}}}]}},
+    {"plan_type": "team", "status": "inactive", "quota": {"rate_limit": {"allowed": true}}},
+    {"plan_type": "business", "status": "active", "quota": null}
+  ]
+}
